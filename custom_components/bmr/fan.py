@@ -1,6 +1,7 @@
 """
 Support for ventilation controlled by BMR HC64.
 """
+from contextlib import suppress
 from typing import Any, Dict, List, Optional
 
 from homeassistant.components.fan import FanEntity, FanEntityFeature
@@ -12,14 +13,17 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from . import BmrCoordinator, BmrEntity
-from .client import BmrVentilationProgram
-from .const import CONF_DATA_COORDINATOR, DOMAIN
+from .client import BmrVentilationProgram, is_valid_ventilation_program
+from .const import CONF_DATA_COORDINATOR, CONF_VENTILATION_PROGRAM, DOMAIN
 
 # one service call at a time, changing the mode is a read-modify-write of the controller settings and the stored schedule
 PARALLEL_UPDATES = 1
 
 PRESET_AUTO = "Auto"
 PRESET_CO2 = "CO2"
+
+BORROWED_NAME = "HA"  # name of the program while it is overwritten by HA
+DEFAULT_POWER = 30  # %, for turning on when nothing else says how much
 
 
 async def async_setup_entry(
@@ -30,7 +34,12 @@ async def async_setup_entry(
     """Set up the fan platform."""
     coordinator = hass.data[DOMAIN][config_entry.entry_id][CONF_DATA_COORDINATOR]
     if (coordinator.data or {}).get("ventilation_settings"):
-        async_add_entities([BmrFan(coordinator, Store(hass, 1, f"bmr_ventilation_{config_entry.entry_id}"))])
+        program_id = config_entry.options.get(CONF_VENTILATION_PROGRAM)
+        async_add_entities([BmrFan(
+            coordinator,
+            Store(hass, 1, f"bmr_ventilation_{config_entry.entry_id}"),
+            None if program_id is None else int(program_id),
+        )])
 
 
 class BmrFan(FanEntity, BmrEntity):
@@ -38,22 +47,29 @@ class BmrFan(FanEntity, BmrEntity):
 
     The controller can't be told to run at a given power, it only follows the program assigned to each day of the week
     (or the CO2 sensor). So a change from HA assigns one program to the whole week, and the original assignment is
-    stored to be put back by the Auto preset. Power is set with the programs that run at one power all day.
+    stored to be put back by the Auto preset. Power is set with the programs that run at one power all day, or by
+    overwriting the program chosen in the options ("borrowed" here), whose original content is put back as well.
     """
 
     _attr_name = "Ventilation"
     _attr_icon = "mdi:hvac"
 
-    def __init__(self, coordinator: BmrCoordinator, store: Store) -> None:
+    def __init__(self, coordinator: BmrCoordinator, store: Store, own_program: Optional[int]) -> None:
         super().__init__(coordinator)
         self._attr_unique_id = f"{coordinator.unique_id}-ventilation-fan"
         self._store = store
-        # {"auto": mode to go back to, "override": mode set from HA}
-        self._saved: Optional[Dict[str, str]] = None
+        self._own_program = own_program  # ID of the program that HA may overwrite
+        # "auto": mode to go back to, "override": mode set from HA,
+        # "borrowed": {"id", "original"} of the program that is overwritten right now
+        self._saved: Dict[str, Any] = {}
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
-        self._saved = await self._store.async_load()
+        self._saved = await self._store.async_load() or {}
+
+    async def _save(self, **changes: Any) -> None:
+        self._saved = {**self._saved, **changes}
+        await self._store.async_save(self._saved)
 
     @property
     def _mode(self) -> str:
@@ -65,7 +81,15 @@ class BmrFan(FanEntity, BmrEntity):
 
     def _is_override(self, mode: str) -> bool:
         """False also after somebody changed the assignment on the controller - that is the new Auto then."""
-        return self._saved is not None and self._saved["override"] == mode
+        return self._saved.get("override") == mode
+
+    @property
+    def _names(self) -> Dict[int, str]:
+        """Program names, the original one for the borrowed program."""
+        names = {p["id"]: p["name"] for p in self._programs}
+        if borrowed := self._saved.get("borrowed"):
+            names[borrowed["id"]] = borrowed["original"][:13].strip()
+        return names
 
     def _constant_power(self, mode: str) -> Optional[int]:
         """Power in % if today's program runs at one power all day."""
@@ -88,9 +112,9 @@ class BmrFan(FanEntity, BmrEntity):
     @property
     def supported_features(self) -> FanEntityFeature:
         features = FanEntityFeature.PRESET_MODE | FanEntityFeature.TURN_ON
-        if self.available and self._program_for_power(100):
+        if self.available and (self._own_program is not None or self._program_for_power(100)):
             features |= FanEntityFeature.SET_SPEED
-        if self.available and self._program_for_power(0):
+        if self.available and (self._own_program is not None or self._program_for_power(0)):
             features |= FanEntityFeature.TURN_OFF
         return features
 
@@ -98,6 +122,8 @@ class BmrFan(FanEntity, BmrEntity):
     def speed_count(self) -> int:
         if not self.available:
             return 1
+        if self._own_program is not None:
+            return 100
         return len({p["constant_power"] for p in self._programs if p["constant_power"]}) or 1
 
     @property
@@ -118,7 +144,7 @@ class BmrFan(FanEntity, BmrEntity):
         if not self.available:
             return [PRESET_AUTO]
         co2 = [PRESET_CO2] if self.coordinator.data["ventilation_settings"]["co2_sensors"] else []
-        return list(dict.fromkeys([PRESET_AUTO, *co2, *(p["name"] for p in self._programs if p["name"])]))
+        return list(dict.fromkeys([PRESET_AUTO, *co2, *filter(None, self._names.values())]))
 
     @property
     def preset_mode(self) -> Optional[str]:
@@ -128,18 +154,26 @@ class BmrFan(FanEntity, BmrEntity):
             return PRESET_AUTO
         if self._mode[0] == "1":
             return PRESET_CO2
-        return next((p["name"] for p in self._programs if p["id"] == int(self._mode[1:3])), None)
+        program_id = int(self._mode[1:3])
+        borrowed = self._saved.get("borrowed")
+        if borrowed and borrowed["id"] == program_id:
+            return None  # runs at the power set from HA
+        return self._names.get(program_id)
 
     async def _override(self, program_id: Optional[int]) -> None:
         """Follow the program all week, None = follow the CO2 sensor."""
         current = await self._read_mode()
         auto = self._saved["auto"] if self._is_override(current) else current
         mode = "1" + current[1:] if program_id is None else "0" + f"{program_id:02d}" * 7
-        await self._write_mode(mode, {"auto": auto, "override": mode})
+        await self._write_mode(mode)
+        await self._save(auto=auto, override=mode)
+        self.async_write_ha_state()
 
     async def _back_to_auto(self) -> None:
         current = await self._read_mode()
-        await self._write_mode(self._saved["auto"] if self._is_override(current) else current, None)
+        await self._write_mode(self._saved["auto"] if self._is_override(current) else current)
+        await self._save(auto=None, override=None)
+        self.async_write_ha_state()
 
     async def _read_mode(self) -> str:
         """Fresh value, the coordinator data may be a minute old."""
@@ -151,25 +185,74 @@ class BmrFan(FanEntity, BmrEntity):
             raise HomeAssistantError("Ventilation is switched off in the controller")
         return settings["mode"]
 
-    async def _write_mode(self, mode: str, saved: Optional[Dict[str, str]]) -> None:
+    async def _write_mode(self, mode: str) -> None:
         try:
             await self.coordinator.client.setVentilationMode(mode)
         except Exception as err:
             raise HomeAssistantError(f"Cannot change the ventilation: {err}") from err
-        self._saved = saved
-        await self._store.async_save(saved)
         self.coordinator.data["ventilation_settings"]["mode"] = mode
-        self.async_write_ha_state()
+
+    async def _read_program(self, program_id: int) -> str:
+        try:
+            return await self.coordinator.client.getVentilationProgram(program_id)
+        except Exception as err:
+            raise HomeAssistantError(f"Cannot read the ventilation program: {err}") from err
+
+    async def _write_program(self, program_id: int, text: str) -> None:
+        try:
+            await self.coordinator.client.setVentilationProgram(program_id, text)
+            self.coordinator.data["ventilation_programs"] = await self.coordinator.client.getVentilationPrograms()
+        except Exception as err:
+            raise HomeAssistantError(f"Cannot change the ventilation program: {err}") from err
+
+    async def _borrow_program(self, program_id: int) -> None:
+        """Store the content of the program before it is overwritten."""
+        original = await self._read_program(program_id)
+        if not is_valid_ventilation_program(original):
+            raise HomeAssistantError(f"Program {original[:13].strip()} can't be overwritten safely, choose another one")
+        await self._save(borrowed={"id": program_id, "original": original})
+
+    async def _return_program(self) -> None:
+        """Put back the original content of the borrowed program, if there is any."""
+        borrowed = self._saved.get("borrowed")
+        if not borrowed:
+            return
+        # anything with another name is not from HA: never overwritten, or already edited on the controller
+        if (await self._read_program(borrowed["id"]))[:13].strip() == BORROWED_NAME:
+            await self._write_program(borrowed["id"], borrowed["original"])
+        await self._save(borrowed=None)
+
+    async def _run_own_program(self, percentage: int) -> None:
+        program_id = self._own_program
+        borrowed = self._saved.get("borrowed")
+        if borrowed and borrowed["id"] != program_id:  # another program was chosen in the options meanwhile
+            await self._return_program()
+            borrowed = None
+        if not borrowed:
+            await self._borrow_program(program_id)
+        try:
+            await self._write_program(program_id, f"{BORROWED_NAME:13}00:00{percentage:03d}2359")
+            await self._override(program_id)
+        except HomeAssistantError:
+            if not borrowed:  # the program may be used by the weekly schedule, don't leave it overwritten
+                with suppress(HomeAssistantError):
+                    await self._return_program()
+            raise
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
+        await self._return_program()
         if preset_mode == PRESET_AUTO:
             await self._back_to_auto()
         elif preset_mode == PRESET_CO2:
             await self._override(None)
         else:
-            await self._override(next(p["id"] for p in self._programs if p["name"] == preset_mode))
+            await self._override(next(i for i, name in self._names.items() if name == preset_mode))
 
     async def async_set_percentage(self, percentage: int) -> None:
+        if self._own_program is not None:
+            await self._run_own_program(percentage)
+            return
+        await self._return_program()
         program = self._program_for_power(percentage)
         if program is None:
             raise HomeAssistantError(f"The controller has no all-day ventilation program to set {percentage} %")
@@ -182,9 +265,9 @@ class BmrFan(FanEntity, BmrEntity):
         elif percentage is not None:
             await self.async_set_percentage(percentage)
         elif not self.is_on:
-            await self._back_to_auto()
+            await self.async_set_preset_mode(PRESET_AUTO)
             if not self.is_on:  # switched off on the controller, not from HA
-                await self.async_set_percentage(1)
+                await self.async_set_percentage(DEFAULT_POWER)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self.async_set_percentage(0)

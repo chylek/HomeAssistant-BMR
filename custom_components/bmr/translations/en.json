@@ -20,6 +20,20 @@
       "already_configured": "The device is already configured."
     }
   },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Ventilation",
+        "description": "The controller can't be told to run the ventilation at a given power, it only follows its programs. If you let Home Assistant overwrite one of them, you can set any power from 0 to 100 %. The original program is put back when you choose the Auto preset or another preset. Leave empty to use only the programs that run at one power all day.",
+        "data": {
+          "ventilation_program": "Program that Home Assistant may overwrite"
+        }
+      }
+    },
+    "abort": {
+      "no_ventilation": "No ventilation programs were loaded from the controller."
+    }
+  },
   "entity": {
     "binary_sensor": {
       "hdo": {

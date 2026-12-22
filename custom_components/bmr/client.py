@@ -31,6 +31,11 @@ def round_to_half(value: float) -> float:
     return round(value * 2) / 2
 
 
+def is_valid_ventilation_program(text: str) -> bool:
+    # ASCII only, a name with other characters might not survive being written back
+    return re.fullmatch(r"[ -~]{13}(\d\d:\d\d\d{7}){0,8}", text, re.ASCII) is not None
+
+
 class AuthException(Exception):
     pass
 
@@ -923,14 +928,26 @@ class Bmr:
         names = re.findall(r".{13}", await self._post("rekuperaceListOfPrograms"))
         programs: List[BmrVentilationProgram] = []
         for program_id, name in enumerate(names):
-            text = await self._post("rekuperaceLoadProgram", {"program": f"{program_id:02d}"})
-            all_day = re.fullmatch(r"00:00(\d{3})(?:2359|2400)", text[13:].strip("\0\r\n "))
+            text = await self.getVentilationProgram(program_id)
+            all_day = re.fullmatch(r"00:00(\d{3})(?:2359|2400)", text[13:].strip())
             programs.append({
                 "id": program_id,
                 "name": name.strip(),
                 "constant_power": int(all_day.group(1)) if all_day else None,
             })
         return programs
+
+    async def getVentilationProgram(self, program_id: int) -> str:
+        """Program as the controller stores it: 13 characters of name and up to 8x start time, power, how long to run."""
+        return (await self._post("rekuperaceLoadProgram", {"program": f"{program_id:02d}"})).rstrip("\0\r\n")
+
+    async def setVentilationProgram(self, program_id: int, text: str) -> None:
+        """Overwrite the program, text is in the format of getVentilationProgram."""
+        if not is_valid_ventilation_program(text):
+            raise ValueError(f"Malformed ventilation program: {text!r}")
+        await self._post("rekuperaceSaveProgram", {"programSettings": f"{program_id:02d}{text}"})
+        if await self.getVentilationProgram(program_id) != text:
+            raise Exception("The controller did not save the ventilation program")
 
     async def getAllData(self) -> "BmrAllData":
         """Get all data from the BMR controller."""

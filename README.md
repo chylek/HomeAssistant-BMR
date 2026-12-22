@@ -70,6 +70,10 @@ update, so you may see one failed update in the log, but it's better to close th
   - **Speed** and **off** use the programs that run at one power all day (a single entry from 00:00 for 23:59) and pick
     the one with the nearest power. Create such programs on the controller (e.g. 0 %, 30 % and 100 %) to get them.
   - **Turn on** goes back to `Auto`.
+- **Any speed from 0 to 100 %**: in the integration's options (**Configure**) choose one ventilation program that Home
+  Assistant may overwrite. It is used only while a speed is set from Home Assistant (named `HA` on the controller), its
+  original content is put back when you choose `Auto` or another preset. So it can also be a program you normally use.
+  Choose `Auto` before you remove the integration, otherwise the program stays overwritten.
 - It takes the ventilation unit about 2 minutes to react. The *Ventilation* sensor shows the actual power.
 - Changing the assignment on the controller ends the override from Home Assistant, the new assignment becomes `Auto`.
 
