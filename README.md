@@ -75,7 +75,8 @@ update, so you may see one failed update in the log, but it's better to close th
   original content is put back when you choose `Auto` or another preset. So it can also be a program you normally use.
   Choose `Auto` before you remove the integration, otherwise the program stays overwritten.
 - It takes the ventilation unit about 2 minutes to react. The *Ventilation* sensor shows the actual power.
-- Changing the assignment on the controller ends the override from Home Assistant, the new assignment becomes `Auto`.
+- Changing the assignment on the controller ends the override from Home Assistant within about a minute: the new
+  assignment becomes `Auto` and an overwritten program gets its original content back.
 
 ### Climate Devices
 - Each heating circuit is represented as a climate entity in Home Assistant.

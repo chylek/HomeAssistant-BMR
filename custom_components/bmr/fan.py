@@ -1,12 +1,14 @@
 """
 Support for ventilation controlled by BMR HC64.
 """
+import asyncio
+import logging
 from contextlib import suppress
 from typing import Any, Dict, List, Optional
 
 from homeassistant.components.fan import FanEntity, FanEntityFeature
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.storage import Store
@@ -16,8 +18,7 @@ from . import BmrCoordinator, BmrEntity
 from .client import BmrVentilationProgram, is_valid_ventilation_program
 from .const import CONF_DATA_COORDINATOR, CONF_VENTILATION_PROGRAM, DOMAIN
 
-# one service call at a time, changing the mode is a read-modify-write of the controller settings and the stored schedule
-PARALLEL_UPDATES = 1
+_LOGGER = logging.getLogger(__name__)
 
 PRESET_AUTO = "Auto"
 PRESET_CO2 = "CO2"
@@ -33,13 +34,24 @@ async def async_setup_entry(
 ) -> None:
     """Set up the fan platform."""
     coordinator = hass.data[DOMAIN][config_entry.entry_id][CONF_DATA_COORDINATOR]
-    if (coordinator.data or {}).get("ventilation_settings"):
-        program_id = config_entry.options.get(CONF_VENTILATION_PROGRAM)
+    program_id = config_entry.options.get(CONF_VENTILATION_PROGRAM)
+    added = False
+
+    @callback
+    def add_when_loaded() -> None:
+        """The settings may fail to load at startup, so wait for the first update that has them."""
+        nonlocal added
+        if added or not (coordinator.data or {}).get("ventilation_settings"):
+            return
+        added = True
         async_add_entities([BmrFan(
             coordinator,
             Store(hass, 1, f"bmr_ventilation_{config_entry.entry_id}"),
             None if program_id is None else int(program_id),
         )])
+
+    config_entry.async_on_unload(coordinator.async_add_listener(add_when_loaded))
+    add_when_loaded()
 
 
 class BmrFan(FanEntity, BmrEntity):
@@ -62,10 +74,33 @@ class BmrFan(FanEntity, BmrEntity):
         # "auto": mode to go back to, "override": mode set from HA,
         # "borrowed": {"id", "original"} of the program that is overwritten right now
         self._saved: Dict[str, Any] = {}
+        # changes are a read-modify-write of the controller settings and of _saved
+        self._lock = asyncio.Lock()
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         self._saved = await self._store.async_load() or {}
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        if self._saved.get("override") or self._saved.get("borrowed"):
+            if self.available and not self._is_override(self._mode):
+                self.hass.async_create_task(self._end_override())
+        super()._handle_coordinator_update()
+
+    async def _end_override(self) -> None:
+        """The assignment was changed on the controller, which ends the override: put back the borrowed program too."""
+        async with self._lock:
+            try:
+                # check again, the update may have been loaded in the middle of a change from HA
+                if self._is_override(await self._read_mode()):
+                    return
+                await self._return_program()
+                await self._save(auto=None, override=None)
+            except HomeAssistantError as err:
+                _LOGGER.warning("Will try again to put back the ventilation program: %s", err)
+                return
+            self.async_write_ha_state()
 
     async def _save(self, **changes: Any) -> None:
         self._saved = {**self._saved, **changes}
@@ -240,6 +275,14 @@ class BmrFan(FanEntity, BmrEntity):
             raise
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
+        async with self._lock:
+            await self._set_preset_mode(preset_mode)
+
+    async def async_set_percentage(self, percentage: int) -> None:
+        async with self._lock:
+            await self._set_percentage(percentage)
+
+    async def _set_preset_mode(self, preset_mode: str) -> None:
         await self._return_program()
         if preset_mode == PRESET_AUTO:
             await self._back_to_auto()
@@ -248,7 +291,7 @@ class BmrFan(FanEntity, BmrEntity):
         else:
             await self._override(next(i for i, name in self._names.items() if name == preset_mode))
 
-    async def async_set_percentage(self, percentage: int) -> None:
+    async def _set_percentage(self, percentage: int) -> None:
         if self._own_program is not None:
             await self._run_own_program(percentage)
             return
@@ -260,14 +303,15 @@ class BmrFan(FanEntity, BmrEntity):
 
     async def async_turn_on(self, percentage: Optional[int] = None, preset_mode: Optional[str] = None,
                             **kwargs: Any) -> None:
-        if preset_mode is not None:
-            await self.async_set_preset_mode(preset_mode)
-        elif percentage is not None:
-            await self.async_set_percentage(percentage)
-        elif not self.is_on:
-            await self.async_set_preset_mode(PRESET_AUTO)
-            if not self.is_on:  # switched off on the controller, not from HA
-                await self.async_set_percentage(DEFAULT_POWER)
+        async with self._lock:
+            if preset_mode is not None:
+                await self._set_preset_mode(preset_mode)
+            elif percentage is not None:
+                await self._set_percentage(percentage)
+            elif not self.is_on:
+                await self._set_preset_mode(PRESET_AUTO)
+                if not self.is_on:  # switched off on the controller, not from HA
+                    await self._set_percentage(DEFAULT_POWER)
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self.async_set_percentage(0)
