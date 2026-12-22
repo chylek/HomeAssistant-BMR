@@ -62,6 +62,22 @@ update, so you may see one failed update in the log, but it's better to close th
 - The controller only accepts four positions: open, closed, slits and intermediate (the last two are configured in the
   BMR service menu), so the position slider moves the shutter to the nearest one. The actual position is reported in %.
 
+### Ventilation
+- A fan entity, only created if ventilation is enabled in the controller. The controller can't be told to run at a given
+  power, it follows the ventilation program assigned to each day of the week, so this is what the entity changes:
+  - **Preset** `Auto`: the weekly assignment from the controller. Any other preset assigns that program to the whole week
+    (`CO2` switches to control by the CO2 sensor) until you choose `Auto` again, which puts the original assignment back.
+  - **Speed** and **off** use the programs that run at one power all day (a single entry from 00:00 for 23:59) and pick
+    the one with the nearest power. Create such programs on the controller (e.g. 0 %, 30 % and 100 %) to get them.
+  - **Turn on** goes back to `Auto`.
+- **Any speed from 0 to 100 %**: in the integration's options (**Configure**) choose one ventilation program that Home
+  Assistant may overwrite. It is used only while a speed is set from Home Assistant (named `HA` on the controller), its
+  original content is put back when you choose `Auto` or another preset. So it can also be a program you normally use.
+  Choose `Auto` before you remove the integration, otherwise the program stays overwritten.
+- It takes the ventilation unit about 2 minutes to react. The *Ventilation* sensor shows the actual power.
+- Changing the assignment on the controller ends the override from Home Assistant within about a minute: the new
+  assignment becomes `Auto` and an overwritten program gets its original content back.
+
 ### Climate Devices
 - Each heating circuit is represented as a climate entity in Home Assistant.
 - Supported modes:

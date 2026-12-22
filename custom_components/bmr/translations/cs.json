@@ -20,6 +20,20 @@
         "already_configured": "Zařízení už bylo nastaveno."
       }
     },
+    "options": {
+      "step": {
+        "init": {
+          "title": "Větrání",
+          "description": "Jednotka neumí spustit větrání na zadaný výkon, řídí se jen svými režimy. Když Home Assistantu dovolíte jeden z nich přepisovat, půjde nastavit libovolný výkon 0-100 %. Původní režim se vrátí, jakmile zvolíte předvolbu Auto nebo jinou předvolbu. Nechte prázdné, pokud se mají používat jen režimy, které běží celý den na jeden výkon.",
+          "data": {
+            "ventilation_program": "Režim, který smí Home Assistant přepisovat"
+          }
+        }
+      },
+      "abort": {
+        "no_ventilation": "Z jednotky se nenačetly žádné režimy větrání."
+      }
+    },
     "entity": {
       "binary_sensor": {
         "hdo": {

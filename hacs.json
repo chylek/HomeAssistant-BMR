@@ -6,7 +6,8 @@
       "sensor",
       "binary_sensor",
       "switch",
-      "cover"
+      "cover",
+      "fan"
     ],
     "country": "CZ",
     "homeassistant": "2024.11.0"

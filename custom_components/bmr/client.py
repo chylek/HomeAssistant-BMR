@@ -31,6 +31,11 @@ def round_to_half(value: float) -> float:
     return round(value * 2) / 2
 
 
+def is_valid_ventilation_program(text: str) -> bool:
+    # ASCII only, a name with other characters might not survive being written back
+    return re.fullmatch(r"[ -~]{13}(\d\d:\d\d\d{7}){0,8}", text, re.ASCII) is not None
+
+
 class AuthException(Exception):
     pass
 
@@ -120,12 +125,14 @@ class Bmr:
         # summer/low mode assignments are one string for all circuits, saved as a whole - serialize the
         # read-modify-write, otherwise rooms changed in parallel (one HA service call on several rooms) get lost
         self._assignment_lock = asyncio.Lock()
+        self._ventilation_lock = asyncio.Lock()
 
     @backoff.on_exception(backoff.expo, Exception, max_tries=BACKOFF_TRIES)
     async def _post(self,
                     url: str,
                     data: Dict[str, Any] = DEFAULT_REQ_DATA,
-                    headers: Optional[Dict[str, str]] = DEFAULT_HEADERS
+                    headers: Optional[Dict[str, str]] = DEFAULT_HEADERS,
+                    allow_empty: bool = False
                     ) -> str:
         """Send a POST request to the BMR controller.
 
@@ -136,6 +143,8 @@ class Bmr:
             url: URL to send the request to.
             data: Data to send in the request.
             headers: Headers to send in the request.
+            allow_empty: Accept a reply of only NUL characters. Some endpoints answer like that even when the
+                request succeeded, the caller has to check the result in another way.
 
         Returns:
             Response text from the server.
@@ -149,7 +158,7 @@ class Bmr:
                 # A controller that is not logged in (e.g. after it restarts, or after an idle web UI tab sent
                 # "timeout") answers every request with a string of NUL characters, some firmwares with the
                 # HTML login page instead of the data.
-                if resp.replace("\0", "").strip() == "":
+                if not allow_empty and resp.replace("\0", "").strip() == "":
                     raise Exception("Empty response - need to re-authenticate")
                 if resp.lstrip().lower().startswith(("<!doctype", "<html")):
                     raise Exception("HTML page instead of data - need to re-authenticate")
@@ -880,6 +889,66 @@ class Bmr:
             "ppm": ppm
         }
 
+    async def _getVentilationSettingsRaw(self) -> str:
+        """Ventilation settings, 49 characters:
+
+        [0] ventilation used, [1] control (0 = weekly programs, 1 = CO2 sensor), [2] number of CO2 sensors,
+        [3] tachometer, [4:20] 4x CO2 limit, [20:32] 4x power for the CO2 limits, [32:35] power for the
+        extractor hood, [35:49] 7x program ID for Monday - Sunday ("-1" = not assigned)
+        """
+        text = (await self._post("rekuperaceLoadSettings")).strip("\0\r\n ")
+        # written back as a whole, so never accept anything that doesn't look exactly right
+        if not re.fullmatch(r"[01]{2}\d{33}(\d\d|-1){7}", text, re.ASCII):
+            raise Exception(f"Server returned malformed ventilation settings: {text!r}")
+        return text
+
+    async def getVentilationSettings(self) -> Optional["BmrVentilationSettings"]:
+        """What controls the ventilation, None if the controller has no ventilation."""
+        text = await self._getVentilationSettingsRaw()
+        if text[0] != "1":
+            return None
+        return {"mode": text[1] + text[35:], "co2_sensors": int(text[2])}
+
+    async def setVentilationMode(self, mode: str) -> None:
+        """Set what controls the ventilation, see BmrVentilationSettings for the format of mode."""
+        async with self._ventilation_lock:
+            text = await self._getVentilationSettingsRaw()
+            new = text[0] + mode[0] + text[2:35] + mode[1:]
+            if new == text:
+                return
+            # the reply is only NULs even if the settings were saved, so read them back instead
+            await self._post("rekuperaceSaveSettings", {"rekuperace": new}, allow_empty=True)
+            if await self._getVentilationSettingsRaw() != new:
+                raise Exception("The controller did not save the ventilation settings")
+
+    async def getVentilationPrograms(self) -> List["BmrVentilationProgram"]:
+        """Load ventilation programs. They are lists of start time, power and how long to run, e.g.
+        "30procent    00:000302359" is 30 % from 00:00 for 23 h 59 min.
+        """
+        names = re.findall(r".{13}", await self._post("rekuperaceListOfPrograms"))
+        programs: List[BmrVentilationProgram] = []
+        for program_id, name in enumerate(names):
+            text = await self.getVentilationProgram(program_id)
+            all_day = re.fullmatch(r"00:00(\d{3})(?:2359|2400)", text[13:].strip())
+            programs.append({
+                "id": program_id,
+                "name": name.strip(),
+                "constant_power": int(all_day.group(1)) if all_day else None,
+            })
+        return programs
+
+    async def getVentilationProgram(self, program_id: int) -> str:
+        """Program as the controller stores it: 13 characters of name and up to 8x start time, power, how long to run."""
+        return (await self._post("rekuperaceLoadProgram", {"program": f"{program_id:02d}"})).rstrip("\0\r\n")
+
+    async def setVentilationProgram(self, program_id: int, text: str) -> None:
+        """Overwrite the program, text is in the format of getVentilationProgram."""
+        if not is_valid_ventilation_program(text):
+            raise ValueError(f"Malformed ventilation program: {text!r}")
+        await self._post("rekuperaceSaveProgram", {"programSettings": f"{program_id:02d}{text}"})
+        if await self.getVentilationProgram(program_id) != text:
+            raise Exception("The controller did not save the ventilation program")
+
     async def getAllData(self) -> "BmrAllData":
         """Get all data from the BMR controller."""
         # iterate over all circuits and get their data
@@ -898,6 +967,15 @@ class Bmr:
             ventilation = await self.getVentilation()
         except Exception:
             ventilation = None
+        ventilation_settings: Optional[BmrVentilationSettings] = None
+        ventilation_programs: List[BmrVentilationProgram] = []
+        try:
+            ventilation_settings = await self.getVentilationSettings()
+            if ventilation_settings is not None:
+                ventilation_programs = await self.getVentilationPrograms()
+        except Exception:
+            ventilation_settings = None
+            _LOGGER.debug("Error while loading ventilation settings", exc_info=True)
         try:
             summer_mode = await self.getSummerMode()
         except Exception:
@@ -934,6 +1012,8 @@ class Bmr:
             "circuits": circuits,
             "hdo": hdo,
             "ventilation": ventilation,
+            "ventilation_settings": ventilation_settings,
+            "ventilation_programs": ventilation_programs,
             "summer_mode": summer_mode,
             "low_mode": low_mode,
             "outdoor_temperature": outdoor_temperature,
@@ -972,10 +1052,23 @@ class BmrAllData(TypedDict):
     circuits: List[BmrCircuitData]
     hdo: Optional[bool]
     ventilation: Optional[Dict[str, int]]
+    ventilation_settings: Optional["BmrVentilationSettings"]
+    ventilation_programs: List["BmrVentilationProgram"]
     summer_mode: Optional[bool]
     low_mode: Optional[BmrLowModeData]
     outdoor_temperature: Optional[float]
     shutters: List["BmrRollerShutterData"]
+
+
+class BmrVentilationSettings(TypedDict):
+    mode: str  # "0" (weekly programs) or "1" (CO2 sensor), followed by 7x two-digit program ID for Monday - Sunday
+    co2_sensors: int  # number of CO2 sensors
+
+
+class BmrVentilationProgram(TypedDict):
+    id: int
+    name: str
+    constant_power: Optional[int]  # power in % if the program runs at one power all day
 
 
 class BmrRollerShutterData(TypedDict):

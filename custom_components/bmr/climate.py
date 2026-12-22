@@ -126,13 +126,13 @@ class BmrClimateEntity(ClimateEntity, BmrEntity):
             return None
 
     @property
-    def temperature_unit(self):
+    def native_temperature_unit(self):
         """ The unit of temperature measurement for the system.
         """
         return UnitOfTemperature.CELSIUS
 
     @property
-    def current_temperature(self) -> Optional[float]:
+    def native_current_temperature(self) -> Optional[float]:
         """ Current temperature.
         """
         if self.circuit:
@@ -152,7 +152,7 @@ class BmrClimateEntity(ClimateEntity, BmrEntity):
         return self.circuit.get("summer_mode", False) if assigned is None else assigned
 
     @property
-    def target_temperature(self):
+    def native_target_temperature(self):
         """ Currently set target temperature.
         """
         if not self.circuit or self._is_off:
@@ -246,7 +246,7 @@ class BmrClimateEntity(ClimateEntity, BmrEntity):
             # schedule to the circuit. The "override" schedule is used for
             # setting the custom target temperature (see set_temperature()
             # below).
-            t = self.target_temperature
+            t = self.native_target_temperature
             _LOGGER.debug(f"Setting HVAC mode to {hvac_mode} with temperature {t}")
             if t is not None:
                 await self.coordinator.client.setTemperatureOverride(self._idx, t)
@@ -360,3 +360,10 @@ class BmrClimateEntity(ClimateEntity, BmrEntity):
             "assigned_to_away": self.circuit.get("low_mode_assigned", False) if self.circuit else False,
             "assigned_to_summer": self.circuit.get("summer_mode_assigned", False) if self.circuit else False,
         }
+
+
+if not hasattr(ClimateEntity, "native_temperature_unit"):
+    # Older HA versions, which only know the names without native_. Newer ones deprecated those (removed in 2027.11).
+    BmrClimateEntity.temperature_unit = BmrClimateEntity.native_temperature_unit
+    BmrClimateEntity.current_temperature = BmrClimateEntity.native_current_temperature
+    BmrClimateEntity.target_temperature = BmrClimateEntity.native_target_temperature
