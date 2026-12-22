@@ -10,7 +10,7 @@ from homeassistant.components.sensor import (
     SensorDeviceClass,
 )
 
-from homeassistant.const import PERCENTAGE, CONCENTRATION_PARTS_PER_MILLION, UnitOfTemperature
+from homeassistant.const import PERCENTAGE, UnitOfTemperature
 from homeassistant.helpers.typing import StateType
 from typing import Optional
 
@@ -37,7 +37,7 @@ async def async_setup_entry(
                 icon="mdi:air-filter",
                 device_class=SensorDeviceClass.CO2,
                 state_class=SensorStateClass.MEASUREMENT,
-                native_unit_of_measurement=CONCENTRATION_PARTS_PER_MILLION,
+                native_unit_of_measurement="ppm",
             ),
             "ventilation", "ppm"
         ),
