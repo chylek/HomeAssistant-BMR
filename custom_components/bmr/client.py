@@ -5,6 +5,7 @@
 import asyncio
 import logging
 import re
+import time
 from datetime import date, datetime, timedelta
 from hashlib import sha256
 from typing import Any, Dict, List, Optional, Tuple, TypedDict
@@ -22,6 +23,7 @@ _LOGGER = logging.getLogger(__name__)
 
 CACHE_DEFAULT_MAXSIZE = 128
 CACHE_DEFAULT_TTL = 10
+CO2_HOLD = 300  # seconds, how long a CO2 reading stands in for zeros
 BACKOFF_TRIES = 5
 DEFAULT_HEADERS = {"Content-Type": "application/x-www-form-urlencoded; charset=UTF-8"}
 DEFAULT_REQ_DATA = {"param": "+"}
@@ -126,6 +128,7 @@ class Bmr:
         # read-modify-write, otherwise rooms changed in parallel (one HA service call on several rooms) get lost
         self._assignment_lock = asyncio.Lock()
         self._ventilation_lock = asyncio.Lock()
+        self._last_ppm: Tuple[Optional[int], float] = (None, 0.0)  # last valid CO2 reading and when it was read
 
     @backoff.on_exception(backoff.expo, Exception, max_tries=BACKOFF_TRIES)
     async def _post(self,
@@ -883,6 +886,14 @@ class Bmr:
         response_text = await self._post("rekuperaceStatus")
         ppm = int(response_text[5:9])
         power = int(response_text[:3])
+
+        # The controller now and then reads 0 ppm for a moment, which is never a real CO2 level. Keep the last
+        # valid value meanwhile, unknown only if the zeros persist (dead sensor).
+        if ppm:
+            self._last_ppm = (ppm, time.monotonic())
+        else:
+            last, read_at = self._last_ppm
+            ppm = last if time.monotonic() - read_at < CO2_HOLD else None
 
         return {
             "power": power,

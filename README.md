@@ -54,7 +54,7 @@ update, so you may see one failed update in the log, but it's better to close th
 
 ### Sensors
 - **Ventilation**: Ventilation speed.
-- **CO2**: CO2 level in PPM.
+- **CO2**: CO2 level in PPM. The controller now and then reads 0 for a moment, the last value is kept then. Unknown if zeros last over 5 minutes.
 - **Outdoor temperature**: Temperature from the WTR01 module. Only created if the module is installed.
 
 ### Covers
